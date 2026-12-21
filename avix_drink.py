@@ -10,6 +10,7 @@ Principes :
 - Tous les accès Tk se font dans le thread principal. Les threads (port série, icône de la
   barre des tâches, clavier, mise à jour) passent par une file d'événements.
 - La box est détectée et reconnectée automatiquement (handshake avec le firmware).
+- Le firmware de la box est embarqué et s'installe depuis Réglages (voir avix_flash.py).
 """
 
 import json
@@ -29,9 +30,12 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 os.environ.setdefault("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1")
 
 import tkinter as tk
+from tkinter import messagebox
 import customtkinter as ctk
 import serial
 import serial.tools.list_ports
+
+import avix_flash
 
 try:
     import pygame
@@ -47,7 +51,7 @@ except Exception:
     winreg = None
 
 APP_NAME = "AVIX Drink System"
-APP_VERSION = "4.0.0"
+APP_VERSION = "4.2.0"
 GITHUB_REPO = "AviX3D/AVIX-Drink-System"
 BAUD = 115200
 IPC_PORT = 47391                       # canal local "ramène la fenêtre" entre instances
@@ -152,6 +156,8 @@ def resource_path(name):
     return os.path.join(base, name)
 
 
+FIRMWARE_HEX = resource_path(os.path.join("firmware", "AVIX_Drink.hex"))    # produit par firmware/build_hex.sh
+
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "AVIX3D")
 SETTINGS_FILE = os.path.join(DATA_DIR, "drink_settings.json")
 LOG_FILE = os.path.join(DATA_DIR, "drink.log")
@@ -182,6 +188,7 @@ DEFAULTS = {
     "pump_mode": "one_push",          # one_push | hold
     "dose_ms": 4000,
     "speed": 255,                     # firmware V2 uniquement
+    "reverse": False,                 # sens de la pompe inversé (moteur câblé à l'envers)
     "ml_per_s": 0.0,                  # calibration (0 = non calibré)
     "last_port": None,
     "forced_port": None,              # avancé : port imposé (firmware ancien)
@@ -381,7 +388,8 @@ class SingleInstance:
 class BoxLink(threading.Thread):
     """Seul ce thread touche au port série. Il envoie ses événements dans `events` :
        ("link", state, info)  state ∈ searching | connected | lost
-       ("rx", line)           ligne reçue du firmware"""
+       ("rx", line)           ligne reçue du firmware
+       ("flash", state, info) state ∈ start | progress | done | error (téléversement du firmware)"""
 
     HANDSHAKE_BANNER_S = 3.2      # la Nano redémarre à l'ouverture du port (~2 s de bootloader)
     PING_TIMEOUT_S = 1.2
@@ -401,6 +409,9 @@ class BoxLink(threading.Thread):
         self.ser = None
         self.port = None
         self.fw = None            # "v2" (PING/PONG) | "v1" (ancien firmware)
+        self.ver = None           # version lue dans la bannière, ex. (2, 1)
+        self._flash_req = None    # (port, image) : téléversement demandé
+        self.flash_opener = None  # tests
         self.connected = False
         self._failed = {}         # port -> instant du dernier échec (évite de le resonder en boucle)
         self._buf = b""
@@ -418,6 +429,10 @@ class BoxLink(threading.Thread):
         self.forced = port or None
         self._retarget.set()
 
+    def flash(self, port, image):
+        """Téléverse le firmware : fait par ce thread, le seul à toucher au port série."""
+        self._flash_req = (port, image)
+
     def stop(self):
         self._stop_ev.set()
 
@@ -429,15 +444,42 @@ class BoxLink(threading.Thread):
         self._emit("link", "searching", None)
         while not self._stop_ev.is_set():
             try:
-                if self.ser is None:
+                if self._flash_req:
+                    self._do_flash()
+                elif self.ser is None:
                     if not self._search():
-                        self._stop_ev.wait(1.5)
+                        self._pause(1.5)
                 else:
                     self._service()
             except Exception as e:                      # ne jamais laisser mourir le thread
                 file_log("link: " + traceback.format_exc())
                 self._drop(f"erreur : {e}")
         self._close(send_off=True)
+
+    def _pause(self, secs):
+        t0 = time.time()
+        while time.time() - t0 < secs and not (self._retarget.is_set() or self._flash_req or self._stop_ev.wait(0.05)):
+            pass
+
+    def _do_flash(self):
+        (port, image), self._flash_req = self._flash_req, None
+        # déjà identifiée comme une drink box (PONG ou bannière) ; un port imposé muet ne suffit pas
+        known = self.connected and self.port == port and (self.fw == "v2" or self.ver is not None)
+        self._emit("flash", "start", {"port": port})
+        self._drop("mise à jour du firmware")
+        try:
+            avix_flash.flash(port, image, opener=self.flash_opener, check_board=not known, log=file_log,
+                             progress=lambda stage, f: self._emit("flash", "progress", {"stage": stage, "frac": f}))
+        except avix_flash.FlashError as e:
+            file_log(f"flash {port}: {e}")
+            self._emit("flash", "error", str(e))
+        except Exception as e:
+            file_log("flash: " + traceback.format_exc())
+            self._emit("flash", "error", f"Erreur inattendue : {e}")
+        else:
+            self.preferred = port
+            self._emit("flash", "done", {"port": port})
+        self._failed.pop(port, None)                       # on la recherche tout de suite
 
     def _candidates(self):
         ports = []
@@ -472,15 +514,15 @@ class BoxLink(threading.Thread):
         return keep
 
     def _search(self):
+        self._retarget.clear()
         if self.forced:
             return self._try_port(self.forced, known=True, forced=True)
         for p in self._candidates():
-            if self._stop_ev.is_set() or self._retarget.is_set():
+            if self._stop_ev.is_set() or self._retarget.is_set() or self._flash_req:
                 break
             known = (getattr(p, "vid", None), getattr(p, "pid", None)) in KNOWN_USB
             if self._try_port(p.device, known=known):
                 return True
-        self._retarget.clear()
         return False
 
     def _readline(self, ser):
@@ -502,17 +544,20 @@ class BoxLink(threading.Thread):
         except Exception:
             self._failed[dev] = time.time()            # occupé (SimHub…) ou absent
             return False
-        fw = None
+        fw = ver = None
         self._buf = b""
         try:
             t0 = time.time()
             banner = False
-            while time.time() - t0 < self.HANDSHAKE_BANNER_S and not self._stop_ev.is_set():
+            while time.time() - t0 < self.HANDSHAKE_BANNER_S and not self._stop_ev.is_set() and not self._flash_req:
                 line = self._readline(ser)
                 if "AVIX" in line.upper():
                     banner = True
+                    ver = avix_flash.banner_version(line)
                     break
-            if banner or forced or dev == self.preferred:
+            if self._flash_req:                        # firmware à envoyer : on lâche ce port tout de suite
+                forced = banner = False
+            elif banner or forced or dev == self.preferred:
                 # on n'écrit que sur un port qui s'est présenté comme une box AVIX (ou déjà connu)
                 ser.reset_input_buffer()
                 ser.write(b"PING\n")
@@ -534,7 +579,7 @@ class BoxLink(threading.Thread):
                 pass
             self._failed[dev] = time.time()
             return False
-        self.ser, self.port, self.fw, self.connected = ser, dev, fw, True
+        self.ser, self.port, self.fw, self.ver, self.connected = ser, dev, fw, ver, True
         self._last_rx = time.time()
         self._last_ping = 0.0
         while not self._cmd.empty():                    # pas de vieille commande au branchement
@@ -543,7 +588,7 @@ class BoxLink(threading.Thread):
             ser.write(b"0")                             # pompe arrêtée par sécurité
         except Exception:
             pass
-        self._emit("link", "connected", {"port": dev, "fw": fw})
+        self._emit("link", "connected", {"port": dev, "fw": fw, "ver": ver})
         return True
 
     def _service(self):
@@ -658,6 +703,16 @@ class App(ctk.CTk):
         self.link_info = {}
         self.pump = "off"              # off | on | rev
         self.pump_src = ""             # app | capot | prime | calib | test
+        self.box_ver = None            # version du firmware de la box, ex. (2, 1) ; None = inconnue ou très ancienne
+        self.flashing = False          # téléversement du firmware en cours
+        self.flash_msg = None          # (texte, genre) : résultat du dernier téléversement
+        try:
+            self.fw_image = avix_flash.load_hex(FIRMWARE_HEX)
+            self.fw_ver = avix_flash.image_version(self.fw_image)
+        except avix_flash.FlashError as e:
+            file_log(f"firmware embarqué : {e}")
+            self.fw_image = self.fw_ver = None
+        self.box_inv = None            # None = inconnu, True = le bouton du capot suit l'inversion, False = firmware trop ancien
         self.pump_t0 = 0.0
         self.purge_ready = True
         self.listening = False
@@ -956,6 +1011,17 @@ class App(ctk.CTk):
         self.speed_note = label(si, "", F_SMALL, MUTED)
         self.speed_note.pack(anchor="w")
 
+        d = Card(p)
+        d.pack(fill="x", pady=(0, 14))
+        dd = ctk.CTkFrame(d, fg_color="transparent")
+        dd.pack(fill="x", padx=22, pady=18)
+        label(dd, "Sens de rotation", F_H2).pack(anchor="w", pady=(0, 6))
+        self.rev_var = tk.BooleanVar(value=self.s["reverse"])
+        ctk.CTkSwitch(dd, text="Inverser le sens de la pompe", variable=self.rev_var, command=self._on_reverse,
+                      progress_color=YEL, font=F_BODY, text_color=TEXT).pack(anchor="w")
+        self.rev_note = label(dd, "", F_SMALL, MUTED, wraplength=640)
+        self.rev_note.pack(anchor="w", pady=(8, 0))
+
         m = Card(p)
         m.pack(fill="x")
         mi = ctk.CTkFrame(m, fg_color="transparent")
@@ -1025,7 +1091,8 @@ class App(ctk.CTk):
          "« Tant que j'appuie » : la boisson coule tant que tu gardes le bouton appuyé (20 s maximum)."),
         ("4. Amorce le tuyau",
          "Mets ta canette, place la tétine au-dessus d'un verre, puis garde « Amorcer » appuyé "
-         "jusqu'à ce que la boisson arrive au bout du tuyau.\n\n"
+         "jusqu'à ce que la boisson arrive au bout du tuyau. Si elle repart vers la canette, "
+         "active « Inverser le sens » dans l'onglet Pompe.\n\n"
          "Après la session, « Purger » renvoie la boisson dans la canette avant de ranger. "
          "Pense à rincer les tuyaux à l'eau."),
         ("C'est prêt !",
@@ -1129,7 +1196,7 @@ class App(ctk.CTk):
         if self.autostart_var.get():
             set_autostart(True)                    # met à jour le chemin si l'exe a été déplacé
         ctk.CTkSwitch(i, text="Lancer au démarrage de Windows (réduite près de l'horloge)", variable=self.autostart_var,
-                      command=self._on_autostart, progress_color=YEL, font=F_BODY).pack(anchor="w", pady=4)
+                      command=self._on_autostart, progress_color=YEL, font=F_BODY, text_color=TEXT).pack(anchor="w", pady=4)
         if winreg is None:
             label(i, "(disponible sous Windows uniquement)", F_SMALL, MUTED).pack(anchor="w")
 
@@ -1147,6 +1214,30 @@ class App(ctk.CTk):
         self.port_menu.pack(side="left", padx=(0, 8))
         ghost_btn(r, "Actualiser", self._refresh_port_menu, width=110).pack(side="left")
         self._refresh_port_menu()
+
+        fc = Card(p)
+        fc.pack(fill="x", pady=(0, 14))
+        fi = ctk.CTkFrame(fc, fg_color="transparent")
+        fi.pack(fill="x", padx=22, pady=18)
+        top = ctk.CTkFrame(fi, fg_color="transparent")
+        top.pack(fill="x")
+        label(top, "Firmware de la box", F_H2).pack(side="left")
+        self.fw_pill = StatusPill(top, "", "off")
+        self.fw_pill.pack(side="right")
+        self.fw_note = label(fi, "", F_SMALL, MUTED, wraplength=640)
+        self.fw_note.pack(anchor="w", pady=(2, 10))
+        self.fw_row = ctk.CTkFrame(fi, fg_color="transparent")
+        self.fw_row.pack(anchor="w")
+        self.fw_menu = ctk.CTkOptionMenu(self.fw_row, values=["—"], fg_color=BG3, button_color=BG4, height=40,
+                                         button_hover_color=BORDER, width=330, font=F_BODY)
+        self.fw_btn = primary_btn(self.fw_row, "", self.flash_start, width=250, text_color_disabled=MUTED)
+        self.fw_btn.pack(side="left")
+        self.fw_refresh = ghost_btn(self.fw_row, "Actualiser", self._refresh_fw_ports, width=110, height=40)
+        self.fw_ports = {}                         # texte du menu -> port
+        self.fw_bar = ctk.CTkProgressBar(fi, height=10, progress_color=YEL, fg_color=BG4)
+        self.fw_bar.set(0)
+        self.fw_state = label(fi, "", F_SMALL, MUTED, wraplength=640)
+        self._refresh_fw_ports()
 
         d = Card(p)
         d.pack(fill="x")
@@ -1186,8 +1277,13 @@ class App(ctk.CTk):
             port = self.link_info.get("port", "")
             self.side_status.set(f"Box connectée ({port})", "ok")
             self.card_box[0].configure(text="Connectée", text_color=GREEN)
-            self.card_box[1].configure(text=f"{port} · firmware {'V2' if fw == 'v2' else 'ancien'}")
+            self.card_box[1].configure(text=f"{port} · firmware {self._box_fw_text()}")
             pill = ("Box connectée sur " + port, "ok")
+        elif self.flashing:
+            self.side_status.set("Mise à jour de la box…", "info")
+            self.card_box[0].configure(text="Mise à jour…", text_color=BLUE)
+            self.card_box[1].configure(text="ne débranche pas la box")
+            pill = ("Mise à jour de la box…", "info")
         else:
             self.side_status.set("Recherche de la box…", "warn")
             self.card_box[0].configure(text="Non connectée", text_color=ORANGE)
@@ -1231,7 +1327,20 @@ class App(ctk.CTk):
         self.speed_val.configure(text=f"{round(s['speed'] / 2.55)} %")
         self.speed_slider.configure(state="normal" if v2 else "disabled")
         self.speed_note.configure(text="Réduis si la boisson arrive trop vite." if v2 else
-                                  "Nécessite le firmware V2 sur la box (sinon la pompe tourne à fond).")
+                                  "Box non connectée, ou firmware trop ancien (à mettre à jour dans Réglages).")
+        # sens
+        self.rev_var.set(s["reverse"])
+        if not s["reverse"]:
+            note = "À activer si la boisson part vers la canette au lieu de la tétine quand tu amorces."
+        elif self.link_state != "connected":
+            note = "Sens inversé. Appliqué dès que la box est branchée."
+        elif self.box_inv:
+            note = "Sens inversé pour l'appli et le bouton du capot."
+        else:
+            note = ("Sens inversé dans l'appli, mais le firmware de la box est ancien : le bouton du capot tourne "
+                    "encore dans l'ancien sens et le débit reste à fond. Mets la box à jour dans Réglages > Firmware de la box.")
+        self.rev_note.configure(text=note, text_color=ORANGE if (s["reverse"] and self.link_state == "connected"
+                                                                  and not self.box_inv) else MUTED)
         # hydratation
         mps = s["ml_per_s"]
         self.calib_lbl.configure(text=(f"Débit calibré : {mps:.1f} ml/s. Les doses s'affichent en ml." if mps > 0 else
@@ -1240,9 +1349,15 @@ class App(ctk.CTk):
         rm = s["reminder_min"]
         self.rem_seg.set("Désactivé" if rm == 0 else f"{rm} min")
         self._refresh_stats()
+        self._refresh_fw()
         self.home_hint.configure(text=self._home_hint())
 
     def _home_hint(self):
+        if self.flashing:
+            return "Mise à jour de la box en cours : ne la débranche pas."
+        if self._fw_outdated():
+            return (f"Une mise à jour de la box est disponible ({avix_flash.version_text(self.fw_ver)}) : "
+                    "un clic dans Réglages > Firmware de la box.")
         if self.link_state != "connected":
             return "Branche la box en USB : elle sera détectée automatiquement."
         if not self.s["binding"]:
@@ -1311,16 +1426,23 @@ class App(ctk.CTk):
             self.link_state = "connected" if state == "connected" else "searching"
             if state == "connected":
                 self.link_info = info
+                self.box_ver = info.get("ver")
                 self.s["last_port"] = info["port"]
-                self.log(f"Box connectée sur {info['port']} (firmware {'V2' if info['fw'] == 'v2' else 'ancien'})", "ok")
+                self.log(f"Box connectée sur {info['port']} (firmware {self._box_fw_text()})", "ok")
                 self.toast("Box connectée ✓", "ok")
+                self.box_inv = None
                 if info["fw"] == "v2":
                     self.link.send(f"SPD:{self.s['speed']}\n")
+                    self._send_inv()
             elif state == "lost":
-                self.log(f"Box déconnectée ({info.get('why')})", "warn")
-                self.toast("Box déconnectée : reconnexion automatique…", "warn")
+                if not self.flashing:
+                    self.flash_msg = None
+                    self.log(f"Box déconnectée ({info.get('why')})", "warn")
+                    self.toast("Box déconnectée : reconnexion automatique…", "warn")
                 self._pump_reset_ui()
             self._refresh_all()
+        elif kind == "flash":
+            self._on_flash(ev[1], ev[2])
         elif kind == "rx":
             self._on_rx(ev[1])
         elif kind == "key":
@@ -1339,12 +1461,28 @@ class App(ctk.CTk):
             st = u[5:].split(" ")[0]
             src = line[line.find("(") + 1:line.find(")")] if "(" in line else ""
             # les échos de nos propres commandes (appli/serie) sont ignorés : l'appli est déjà à jour
-            if st == "ON" and self.pump == "off" and "bouton" in src:
+            if st in ("ON", "REV") and self.pump == "off" and "bouton" in src:
                 self._pump_started("capot")
             elif st == "OFF" and self.pump != "off" and (self.pump_src == "capot" or "securite" in src):
                 self._pump_stopped()
             if "securite" in src:
                 self.log("La box a coupé la pompe (sécurité 20 s)", "warn")
+            return
+        if u.startswith("OK:INV"):
+            if self.box_inv is not True:
+                self.box_inv = True
+                self.box_ver = self.box_ver or (2, 1)       # bannière manquée : INV existe depuis la V2.1
+                self._refresh_all()
+            return
+        if u.startswith("ERR:INV"):              # firmware V2.0 : seul l'appli inverse
+            if self.box_inv is not False:
+                self.box_inv = False
+                self.box_ver = self.box_ver or (2, 0)
+                if self.s["reverse"]:
+                    self.log("Firmware sans inversion : le bouton du capot garde l'ancien sens (mets la box à jour dans Réglages)", "warn")
+                self._refresh_all()
+            return
+        if u.startswith("OK:"):
             return
         if u.startswith("BTN:"):
             self.log("Bouton du capot " + ("appuyé" if u.endswith("1") else "relâché"), "info")
@@ -1358,11 +1496,15 @@ class App(ctk.CTk):
                 self._pump_reset_ui()
                 if self.link_info.get("fw") == "v2":
                     self.link.send(f"SPD:{self.s['speed']}\n")
+                    self._send_inv()
             return
         self.log("Box → " + line, "muted")
 
     # ------------------------------------------------------------------ pompe
     def _require_box(self):
+        if self.flashing:
+            self.toast("Mise à jour de la box en cours…", "info")
+            return False
         if self.link_state != "connected":
             self.toast("Branche la box d'abord.", "warn")
             return False
@@ -1413,7 +1555,7 @@ class App(ctk.CTk):
             return False
         if self.pump == "on":
             return self.pump_src == src     # déjà en marche pour une autre raison : on ne la "reprend" pas
-        if self.link.send("1"):
+        if self.link.send(self._fwd_cmd()):
             self._pump_started(src)
             self.log("Pompe : marche" + {"app": "", "prime": " (amorçage)", "calib": " (calibration)"}.get(src, ""), "act")
             return True
@@ -1472,7 +1614,7 @@ class App(ctk.CTk):
             return
         if self.pump == "on":
             self._pump_off()
-        if not self.link.send("2"):
+        if not self.link.send(self._rev_cmd()):
             return
         self.pump = "rev"
         self.pump_src = "purge"
@@ -1490,6 +1632,30 @@ class App(ctk.CTk):
             self._set_ring("off")
             self._purge_cooldown()
         self.later("purge_end", PURGE_MS, end)
+
+    # sens : '1' et '2' restent des sens moteur absolus ; l'appli choisit lequel est « vers la tétine ».
+    # INV:x sert seulement au bouton du capot et à la couleur de la LED (firmware V2.1).
+    def _fwd_cmd(self):
+        return "2" if self.s["reverse"] else "1"
+
+    def _rev_cmd(self):
+        return "1" if self.s["reverse"] else "2"
+
+    def _send_inv(self):
+        if self.link_info.get("fw") == "v2":
+            self.link.send(f"INV:{1 if self.s['reverse'] else 0}\n")
+
+    def _on_reverse(self):
+        on = bool(self.rev_var.get())
+        if on == self.s["reverse"]:
+            return
+        if self.pump != "off":                   # jamais de changement de sens moteur en marche
+            self._pump_off("changement de sens")
+        self.s["reverse"] = on
+        self._send_inv()
+        self.log("Sens de la pompe : " + ("inversé" if on else "normal"), "info")
+        self.toast("Sens inversé ✓" if on else "Sens normal ✓", "ok")
+        self._refresh_all()
 
     def _purge_cooldown(self):
         for b in (self.purge_btn, self.purge_btn_home):
@@ -1729,6 +1895,148 @@ class App(ctk.CTk):
         self.link.set_forced(port)
         self.log("Connexion : " + (f"port imposé {port}" if port else "détection automatique"), "info")
 
+    # ------------------------------------------------------------------ firmware de la box
+    def _box_fw_text(self):
+        if self.box_ver:
+            return avix_flash.version_text(self.box_ver)
+        return "V2" if self.link_info.get("fw") == "v2" else "ancien"
+
+    def _fw_outdated(self):
+        """La box connectée a un firmware plus ancien que celui de l'appli."""
+        if self.link_state != "connected" or not self.fw_ver:
+            return False
+        if self.box_ver:
+            return self.box_ver < self.fw_ver
+        return self.link_info.get("fw") == "v1"        # V2 sans bannière : la version arrive avec la réponse à INV
+
+    def _refresh_fw_ports(self):
+        """Cartes USB-série branchées (sans box connectée, c'est l'utilisateur qui choisit)."""
+        try:
+            ports = [p for p in serial.tools.list_ports.comports()
+                     if "BTHENUM" not in (p.hwid or "").upper() and "BLUETOOTH" not in (p.description or "").upper()]
+        except Exception:
+            ports = []
+        known = [p for p in ports if (p.vid, p.pid) in KNOWN_USB]
+        ports = known + [p for p in ports if p not in known]
+        before = self.fw_ports.get(self.fw_menu.get())
+        self.fw_ports = {}
+        for p in ports:
+            desc = (p.description or "").replace(f"({p.device})", "").strip()
+            self.fw_ports[f"{p.device} · {desc}"[:44] if desc and desc != "n/a" else p.device] = p.device
+        names = list(self.fw_ports)
+        self.fw_menu.configure(values=names or ["Aucune carte branchée"])
+        keep = next((n for n, d in self.fw_ports.items() if d == before), None)
+        # une seule Nano branchée : c'est elle ; plusieurs : on ne devine pas
+        auto = names[0] if len(known) == 1 or len(names) == 1 else None
+        self.fw_menu.set(keep or auto or ("Choisis le port de la box" if names else "Aucune carte branchée"))
+
+    def _fw_btn_style(self, main):
+        """Jaune quand il y a quelque chose à faire, discret sinon."""
+        self.fw_btn.configure(fg_color=YEL if main else BG3, hover_color=YEL_DK if main else BG4,
+                              text_color="#000000" if main else TEXT2, border_width=0 if main else 1, border_color=BORDER)
+
+    def _refresh_fw(self):
+        new = avix_flash.version_text(self.fw_ver)
+        con = self.link_state == "connected"
+        if self.fw_image is None:
+            self.fw_pill.set("indisponible", "err")
+            self.fw_note.configure(text="Le firmware n'est pas dans cette copie de l'appli. Réinstalle-la.")
+            self.fw_btn.configure(text="Installer", state="disabled")
+        elif self.flashing:
+            self.fw_pill.set("Envoi en cours", "info")
+            self.fw_note.configure(text="Ça prend une dizaine de secondes. La box redémarre toute seule à la fin.")
+            self._fw_btn_style(False)
+            self.fw_btn.configure(text="Envoi en cours…", state="disabled")
+        elif con:
+            old = self._fw_outdated()
+            self.fw_pill.set(f"{self._box_fw_text()} · " + ("mise à jour disponible" if old else "à jour"), "warn" if old else "ok")
+            self.fw_note.configure(text=(f"La box a le firmware {self._box_fw_text()}, l'appli contient la {new}. "
+                                         "La mise à jour prend une dizaine de secondes et garde tes réglages." if old else
+                                         "Rien à faire. Tu peux le réinstaller si la box se comporte bizarrement."))
+            self._fw_btn_style(old)
+            self.fw_btn.configure(text=f"Mettre à jour en {new}" if old else f"Réinstaller la {new}", state="normal")
+        else:
+            self.fw_pill.set("Box non connectée", "off")
+            self.fw_note.configure(text="Carte neuve, ou box qui n'est pas reconnue ? Branche-la en USB, choisis son port "
+                                        f"et installe le firmware {new}. Pas besoin de l'Arduino IDE.")
+            self._fw_btn_style(True)
+            self.fw_btn.configure(text=f"Installer le firmware {new}", state="normal")
+        # le choix du port ne sert que si la box n'est pas reconnue
+        pick = not con and not self.flashing and self.fw_image is not None
+        if pick != bool(self.fw_menu.winfo_manager()):
+            if pick:
+                self._refresh_fw_ports()
+                self.fw_menu.pack(side="left", padx=(0, 8), before=self.fw_btn)
+                self.fw_refresh.pack(side="left", padx=(8, 0))
+            else:
+                self.fw_menu.pack_forget()
+                self.fw_refresh.pack_forget()
+        if self.flashing != bool(self.fw_bar.winfo_manager()):
+            if self.flashing:
+                self.fw_bar.pack(fill="x", pady=(14, 0), after=self.fw_row)
+            else:
+                self.fw_bar.pack_forget()
+        if self.flash_msg:
+            self.fw_state.configure(text=self.flash_msg[0], text_color=StatusPill.COLORS[self.flash_msg[1]][0])
+            if not self.fw_state.winfo_manager():
+                self.fw_state.pack(anchor="w", pady=(8, 0))
+        elif self.fw_state.winfo_manager():
+            self.fw_state.pack_forget()
+
+    def flash_start(self):
+        if self.flashing or self.fw_image is None:
+            return
+        con = self.link_state == "connected"
+        if con:
+            port = self.link_info["port"]
+        else:
+            port = self.fw_ports.get(self.fw_menu.get())
+            if port is None:
+                self._refresh_fw_ports()
+                port = self.fw_ports.get(self.fw_menu.get())
+            if port is None:
+                self.toast("Branche la box en USB, puis choisis son port." if not self.fw_ports else "Choisis le port de la box.", "warn")
+                return
+        # une box qui s'est présentée comme telle n'a pas besoin de confirmation ; un port choisi à la main, si
+        sure = con and (self.link_info.get("fw") == "v2" or self.box_ver is not None)
+        if not sure and not messagebox.askyesno(
+                "Installer le firmware",
+                f"Installer le firmware AVIX Drink sur la carte branchée sur {port} ?\n\n"
+                "Le programme déjà présent sur cette carte sera remplacé. "
+                "Vérifie que c'est bien la drink box, pas l'Arduino d'un autre accessoire.", parent=self):
+            return
+        if self.pump != "off":
+            self._pump_off("mise à jour")
+        self.flashing = True
+        self.flash_msg = ("Préparation…", "info")
+        self.fw_bar.set(0)
+        self.log(f"Firmware {avix_flash.version_text(self.fw_ver)} : envoi sur {port}", "act")
+        self.link.flash(port, self.fw_image)
+        self._refresh_all()
+
+    def _on_flash(self, state, info):
+        if state == "progress":
+            stage, f = info["stage"], info["frac"]
+            text = {"check": "Vérification de la carte…", "connect": "Connexion à la carte…",
+                    "write": f"Envoi du firmware… {f:.0%}", "verify": f"Relecture… {f:.0%}"}[stage].replace("%", " %")
+            self.flash_msg = (text + "  Ne débranche pas la box.", "info")
+            self.fw_bar.set({"check": 0.03, "connect": 0.06, "write": 0.06 + 0.54 * f, "verify": 0.6 + 0.4 * f}[stage])
+            self.fw_state.configure(text=self.flash_msg[0])
+            return
+        if state == "start":
+            return
+        self.flashing = False
+        new = avix_flash.version_text(self.fw_ver)
+        if state == "done":
+            self.flash_msg = (f"Firmware {new} installé et vérifié ✓", "ok")
+            self.log(f"Firmware {new} installé et vérifié", "ok")
+            self.toast(f"Firmware {new} installé ✓  La box redémarre.", "ok")
+        else:
+            self.flash_msg = (info, "err")
+            self.log(f"Firmware : {info}", "err")
+            self.toast("Le firmware n'a pas pu être installé (détails dans Réglages).", "err", 6000)
+        self._refresh_all()
+
     # ------------------------------------------------------------------ calibration / hydratation
     def calib_start(self):
         if self.pump != "off":
@@ -1829,6 +2137,10 @@ class App(ctk.CTk):
     def quit_app(self):
         if self._closing:
             return
+        if self.flashing:                        # ne jamais couper un envoi en cours
+            self.show_window()
+            self.toast("Attends la fin de la mise à jour de la box avant de quitter.", "warn")
+            return
         self._closing = True
         try:
             self.link.send("0")
@@ -1882,8 +2194,8 @@ class App(ctk.CTk):
 
     def copy_diag(self):
         info = [f"{APP_NAME} {APP_VERSION}", f"Python {sys.version.split()[0]} · {sys.platform}",
-                f"Box : {self.link_state} {self.link_info}", f"Déclencheur : {self.s['binding']}",
-                f"Mode : {self.s['pump_mode']} · dose {self.s['dose_ms']} ms · débit {self.s['speed']}",
+                f"Box : {self.link_state} {self.link_info} · firmware appli {avix_flash.version_text(self.fw_ver)}", f"Déclencheur : {self.s['binding']}",
+                f"Mode : {self.s['pump_mode']} · dose {self.s['dose_ms']} ms · débit {self.s['speed']} · sens {'inversé' if self.s['reverse'] else 'normal'} (capot : {self.box_inv})",
                 f"Ports : {[p.device + ' ' + (p.description or '') for p in serial.tools.list_ports.comports()]}",
                 f"Manettes : {[js.get_name() for js in self.joysticks.values()]}", "", "Journal :"] + self._log_lines[-60:]
         self.clipboard_clear()

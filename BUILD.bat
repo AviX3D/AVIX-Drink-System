@@ -32,7 +32,7 @@ echo  (ignore pour Python - non necessaire)
 echo.
 
 echo  [3/3] Compilation du .exe...
-pyinstaller --noconfirm --onefile --windowed --name "AVIX Drink System" --icon avix.ico --add-data "avix.ico;." --add-data "logo.png;." --add-data "fonts;fonts" --collect-data customtkinter --hidden-import pystray._win32 avix_drink.py
+pyinstaller --noconfirm --onefile --windowed --name "AVIX Drink System" --icon avix.ico --add-data "avix.ico;." --add-data "logo.png;." --add-data "fonts;fonts" --add-data "firmware/AVIX_Drink.hex;firmware" --collect-data customtkinter --hidden-import pystray._win32 avix_drink.py
 
 if not %errorlevel% == 0 (
     echo.

@@ -6,7 +6,7 @@ a = Analysis(
     ['avix_drink.py'],
     pathex=[],
     binaries=[],
-    datas=[('avix.ico', '.'), ('logo.png', '.'), ('fonts', 'fonts')] + collect_data_files('customtkinter'),
+    datas=[('avix.ico', '.'), ('logo.png', '.'), ('fonts', 'fonts'), ('firmware/AVIX_Drink.hex', 'firmware')] + collect_data_files('customtkinter'),
     hiddenimports=["pystray._win32"],
     hookspath=[],
     hooksconfig={},
