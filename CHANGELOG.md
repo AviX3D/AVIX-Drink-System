@@ -1,5 +1,11 @@
 # Changelog
 
+## v4.2.0
+- **Firmware installé depuis l'appli** : *Réglages > Firmware de la box*. Un clic met la box à jour, ou programme une Arduino Nano neuve. Plus besoin de l'Arduino IDE.
+- L'appli affiche la version du firmware de la box et prévient quand une mise à jour existe.
+- Les deux bootloaders des Nano (récent et « Old Bootloader » des clones CH340) sont essayés tout seuls. Chaque envoi est relu et vérifié, et les réglages gardés dans la box sont conservés.
+- Sécurités : pompe arrêtée avant l'envoi, puce contrôlée, refus d'écraser un autre produit AVIX (Wind, LightBox…), impossible de quitter l'appli pendant l'envoi.
+
 ## v4.1.0
 - **Inverser le sens de la pompe** : interrupteur dans l'onglet *Pompe*, pour un moteur câblé à l'envers. Doses, amorçage, calibration et purge suivent le nouveau sens. Changer de sens arrête d'abord la pompe.
 - Firmware **V2.1** : commande `INV:1/0` mémorisée dans la box. Le bouton du capot tourne dans le bon sens, la LED reste verte quand ça coule, et le débit réglé s'applique quel que soit le sens.

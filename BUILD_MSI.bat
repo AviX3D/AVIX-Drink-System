@@ -27,6 +27,7 @@ pyinstaller --noconfirm --onefile --windowed --name "AVIX Drink System" ^
     --add-data "avix.ico;." ^
     --add-data "logo.png;." ^
     --add-data "fonts;fonts" ^
+    --add-data "firmware/AVIX_Drink.hex;firmware" ^
     --hidden-import customtkinter ^
     --hidden-import serial ^
     --hidden-import pygame ^

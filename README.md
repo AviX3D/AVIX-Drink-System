@@ -28,6 +28,7 @@ L'appli te prévient quand une nouvelle version sort.
 | **Débit réglable** | Avec le firmware V2. |
 | **Inverser le sens** | Un interrupteur dans *Pompe* si le moteur est câblé à l'envers (la boisson repart vers la canette). Avec le firmware V2.1, le bouton du capot suit aussi. |
 | **Amorcer / Purger** | Amorcer : la pompe tourne tant que tu maintiens le bouton, pour remplir le tuyau. Purger : 3 s à l'envers pour renvoyer la boisson dans la canette. |
+| **Firmware en un clic** | *Réglages > Firmware de la box* : met la box à jour ou programme une Nano neuve, sans Arduino IDE. L'appli prévient quand une mise à jour existe. |
 | **Hydratation** | Calibration en ml, compteur de la session et du jour, rappel « pense à boire » toutes les 10 à 30 min. |
 | **STOP** | Toujours visible, et aussi dans le menu de l'icône près de l'horloge. |
 | **Instance unique** | Relancer l'appli ramène la fenêtre déjà ouverte : elle ne s'ouvre jamais deux fois. |
@@ -44,7 +45,10 @@ L'appli te prévient quand une nouvelle version sort.
 
 ## Firmware de la box
 
-`firmware/AVIX_Drink_V2/AVIX_Drink_V2.ino` (bibliothèque **Adafruit NeoPixel**).
+Il s'installe depuis l'appli : *Réglages > Firmware de la box*. Si la box est connectée, un clic suffit. Pour une Nano neuve, branche-la, choisis son port et clique sur « Installer le firmware ».
+L'envoi prend une dizaine de secondes, il est relu et vérifié. S'il est interrompu, il suffit de recommencer.
+
+Code source : `firmware/AVIX_Drink_V2/AVIX_Drink_V2.ino` (bibliothèque **Adafruit NeoPixel**). Version compilée, embarquée dans l'appli : `firmware/AVIX_Drink.hex`.
 
 | Envoyé par l'appli | Action |
 |---|---|
@@ -66,7 +70,8 @@ Un ancien firmware (sans `PING`) reste utilisable : il est reconnu à sa banniè
 
 - `pip install -r requirements.txt pyinstaller`
 - `BUILD.bat` → `dist\AVIX Drink System.exe` · `BUILD_MSI.bat` → installeur (NSIS)
-- Tests (Linux ou WSL, avec une fausse box) : `python tests/test_link.py`, `xvfb-run python tests/test_gui.py`, `python tests/test_single.py`
+- Firmware modifié ? Change le numéro de version dans la bannière du `.ino`, relance `firmware/build_hex.sh` (Linux ou WSL) et recompile l'appli : elle proposera la mise à jour aux box plus anciennes.
+- Tests (Linux ou WSL, avec une fausse box) : `python tests/test_link.py`, `python tests/test_flash.py`, `xvfb-run python tests/test_gui.py`, `python tests/test_single.py`
 - Publier une version : voir **[GITHUB_SETUP.md](GITHUB_SETUP.md)**. Le tag GitHub (`v4.0.0`) doit correspondre à `APP_VERSION` dans `avix_drink.py`.
 
 ---

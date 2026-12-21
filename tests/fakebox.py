@@ -23,7 +23,7 @@ class FakeBox:
         pinged = False
         while self.alive:
             if self.mode in ("v1", "v2") and not pinged and time.time() - last_banner > 0.8:
-                self.w("=== AVIX DRINK SYSTEM V2 - pret ===\r\n"); last_banner = time.time()
+                self.w(f"=== AVIX DRINK SYSTEM {'V2.1' if self.fw21 else 'V2'} - pret ===\r\n"); last_banner = time.time()
             import select
             r, _, _ = select.select([self.master], [], [], 0.05)
             if not r: continue
